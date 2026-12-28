@@ -51,4 +51,14 @@ keyAlias=foliopulse
 keyPassword=your-key-password
 ```
 
+### Automated GitHub Releases (GitHub Actions)
+
+Pushing a version tag (e.g. `git tag v1.0.1 && git push origin v1.0.1`) or running the **Build & Publish Signed Release APK** workflow manually in GitHub Actions automatically runs unit tests, builds & verifies the signed release APK, and attaches `FolioPulse-<tag>-release.apk` (plus its `.sha256` checksum) to the GitHub Release.
+
+To keep the same signing certificate across all future updates (recommended so Android lets you upgrade in place without uninstalling), add these four repository secrets under **Settings → Secrets and variables → Actions**:
+- `KEYSTORE_BASE64`: Base64-encoded contents of your `.jks` keystore (`base64 -w 0 your-key.jks`)
+- `KEYSTORE_PASSWORD`: Keystore password
+- `KEY_ALIAS`: Key alias (e.g. `foliopulse`)
+- `KEY_PASSWORD`: Key password
+
 Or open the `FolioPulse` folder directly in Android Studio (Ladybug or newer, JDK 17+, Android SDK 35).
