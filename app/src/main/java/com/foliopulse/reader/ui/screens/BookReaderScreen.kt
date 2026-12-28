@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,11 +21,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
@@ -56,6 +61,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,18 +70,26 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.foliopulse.reader.data.db.BookmarkEntity
+import com.foliopulse.reader.data.ebook.BookPage
+import com.foliopulse.reader.data.ebook.BookPaginator
 import com.foliopulse.reader.data.model.BookChapter
 import com.foliopulse.reader.data.model.BookFormat
 import com.foliopulse.reader.data.model.ParsedBook
+import com.foliopulse.reader.data.model.ReadingMode
 import com.foliopulse.reader.ui.MainViewModel
 import com.foliopulse.reader.ui.components.ReaderTypographySheet
 import com.foliopulse.reader.ui.components.toComposeFontFamily
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
@@ -90,12 +104,11 @@ fun BookReaderScreen(
     val book by viewModel.observeBook(bookId).collectAsState(initial = null)
     val bookmarks by viewModel.observeBookmarks(bookId).collectAsState(initial = emptyList())
     val settings by viewModel.readerSettings.collectAsState()
+    val scope = rememberCoroutineScope()
 
     var parsedBook by remember { mutableStateOf<ParsedBook?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(true) }
-    var currentIndex by remember { mutableIntStateOf(0) }
-    var initializedPosition by remember { mutableStateOf(false) }
 
     var showControls by remember { mutableStateOf(true) }
     var showTypographySheet by remember { mutableStateOf(false) }
@@ -108,46 +121,189 @@ fun BookReaderScreen(
 
     LaunchedEffect(book?.id, book?.filePath) {
         val currentBook = book ?: return@LaunchedEffect
-        if (!initializedPosition) {
-            currentIndex = currentBook.currentChapter.coerceAtLeast(0)
-            initializedPosition = true
-        }
         isLoading = true
         loadError = null
         if (BookFormat.fromString(currentBook.format) == BookFormat.PDF) {
             isLoading = false
         } else {
             viewModel.loadParsedBook(currentBook)
-                .onSuccess {
-                    parsedBook = it
-                    currentIndex = currentIndex.coerceIn(0, (it.chapters.size - 1).coerceAtLeast(0))
-                }
-                .onFailure { err ->
-                    loadError = err.message ?: "Failed to open book"
-                }
+                .onSuccess { parsedBook = it }
+                .onFailure { err -> loadError = err.message ?: "Failed to open book" }
             isLoading = false
         }
     }
 
     val isPdf = book?.let { BookFormat.fromString(it.format) == BookFormat.PDF } == true
-    val totalUnits = if (isPdf) {
-        book?.totalChapters?.coerceAtLeast(1) ?: 1
-    } else {
-        parsedBook?.chapters?.size?.coerceAtLeast(1) ?: 1
-    }
 
-    LaunchedEffect(currentIndex, totalUnits, book?.id) {
-        val currentBook = book ?: return@LaunchedEffect
-        if (initializedPosition) {
-            viewModel.updateBookProgress(currentBook.id, currentIndex, 0, totalUnits)
-        }
-    }
-
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(bgColor)
     ) {
+        val density = LocalDensity.current
+        val textMeasurer = rememberTextMeasurer()
+        val fontFamily = settings.font.toComposeFontFamily()
+
+        // Measure exact viewport capacity for accurate pagination
+        val pages: List<BookPage> = remember(
+            parsedBook,
+            maxWidth,
+            maxHeight,
+            settings.fontSizeSp,
+            settings.lineHeightMultiplier,
+            settings.horizontalMarginDp,
+            settings.font
+        ) {
+            val chapters = parsedBook?.chapters.orEmpty()
+            if (chapters.isEmpty() || isPdf) {
+                emptyList()
+            } else {
+                val sample = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789"
+                val measured = textMeasurer.measure(
+                    text = sample,
+                    style = TextStyle(
+                        fontSize = settings.fontSizeSp.sp,
+                        fontFamily = fontFamily
+                    )
+                )
+                val avgCharWidthPx = (measured.size.width.toFloat() / sample.length).coerceAtLeast(8f)
+                val availWidthPx = with(density) {
+                    (maxWidth - (settings.horizontalMarginDp * 2).dp).toPx().coerceAtLeast(120f)
+                }
+                val availHeightPx = with(density) {
+                    // Reserve safe space for status bar, top breathing room, and bottom page footer
+                    (maxHeight - 132.dp).toPx().coerceAtLeast(180f)
+                }
+                val lineHeightPx = with(density) {
+                    (settings.fontSizeSp * settings.lineHeightMultiplier).sp.toPx().coerceAtLeast(16f)
+                }
+                val maxCharsPerLine = ((availWidthPx / avgCharWidthPx) * 0.90f).toInt().coerceAtLeast(18)
+                val maxLinesPerPage = ((availHeightPx / lineHeightPx) * 0.86f).toInt().coerceAtLeast(6)
+                BookPaginator.paginateBook(chapters, maxCharsPerLine, maxLinesPerPage)
+            }
+        }
+
+        val chapters = parsedBook?.chapters.orEmpty()
+        val isPagedText = !isPdf && settings.readingMode == ReadingMode.PAGED
+        val totalPages = when {
+            isPdf -> (book?.totalChapters ?: 1).coerceAtLeast(1)
+            isPagedText -> pages.size.coerceAtLeast(1)
+            else -> chapters.size.coerceAtLeast(1)
+        }
+
+        val initialPage = remember(book?.id, isPdf, isPagedText, pages.size, chapters.size) {
+            val savedChapter = (book?.currentChapter ?: 0).coerceAtLeast(0)
+            val savedOffset = (book?.currentScrollOffset ?: 0).coerceAtLeast(0)
+            when {
+                isPdf -> savedChapter.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                isPagedText && pages.isNotEmpty() -> {
+                    val exact = pages.indexOfFirst {
+                        it.chapterIndex == savedChapter && it.pageInChapter == savedOffset
+                    }
+                    if (exact >= 0) {
+                        exact
+                    } else {
+                        val firstInChapter = pages.indexOfFirst { it.chapterIndex == savedChapter }
+                        if (firstInChapter >= 0) firstInChapter else 0
+                    }
+                }
+                else -> savedChapter.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+            }
+        }
+
+        val pagerState = rememberPagerState(
+            initialPage = initialPage,
+            pageCount = { totalPages }
+        )
+
+        // Restore position once pages finish loading/re-paginating
+        var restoredForBookId by remember { mutableStateOf<Long?>(null) }
+        LaunchedEffect(book?.id, pages.size, isPdf, isPagedText) {
+            val currentBook = book ?: return@LaunchedEffect
+            if (isLoading) return@LaunchedEffect
+            if (!isPdf && chapters.isEmpty()) return@LaunchedEffect
+            if (restoredForBookId != currentBook.id) {
+                pagerState.scrollToPage(initialPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
+                restoredForBookId = currentBook.id
+            }
+        }
+
+        // Auto-hide controls smoothly as soon as the user swipes to turn a page
+        LaunchedEffect(pagerState.isScrollInProgress) {
+            if (pagerState.isScrollInProgress && showControls) {
+                showControls = false
+            }
+        }
+
+        // Persist progress whenever the user swipes or jumps to another page
+        LaunchedEffect(pagerState.currentPage, totalPages, isPdf, isPagedText, restoredForBookId) {
+            val currentBook = book ?: return@LaunchedEffect
+            if (restoredForBookId != currentBook.id) return@LaunchedEffect
+
+            when {
+                isPdf -> {
+                    viewModel.updateBookProgress(
+                        bookId = currentBook.id,
+                        chapterIndex = pagerState.currentPage,
+                        scrollOffset = 0,
+                        totalChapters = totalPages
+                    )
+                }
+                isPagedText -> {
+                    val currentPageObj = pages.getOrNull(pagerState.currentPage)
+                    if (currentPageObj != null) {
+                        val totalChaptersCount = chapters.size.coerceAtLeast(1)
+                        val percent = (((pagerState.currentPage + 1f) / totalPages.toFloat()) * 100f)
+                            .roundToInt()
+                            .coerceIn(0, 100)
+                        viewModel.updateBookProgress(
+                            bookId = currentBook.id,
+                            chapterIndex = currentPageObj.chapterIndex,
+                            scrollOffset = currentPageObj.pageInChapter,
+                            totalChapters = totalChaptersCount,
+                            progressPercentOverride = percent
+                        )
+                    }
+                }
+                else -> {
+                    viewModel.updateBookProgress(
+                        bookId = currentBook.id,
+                        chapterIndex = pagerState.currentPage,
+                        scrollOffset = 0,
+                        totalChapters = chapters.size.coerceAtLeast(1)
+                    )
+                }
+            }
+        }
+
+        val currentChapterIndex = when {
+            isPdf -> pagerState.currentPage
+            isPagedText -> pages.getOrNull(pagerState.currentPage)?.chapterIndex ?: 0
+            else -> pagerState.currentPage
+        }
+
+        val currentSubtitle = when {
+            isPdf -> "Page ${pagerState.currentPage + 1} of $totalPages"
+            isPagedText -> pages.getOrNull(pagerState.currentPage)?.chapterTitle ?: "Page ${pagerState.currentPage + 1}"
+            else -> chapters.getOrNull(pagerState.currentPage)?.title ?: "Chapter ${pagerState.currentPage + 1}"
+        }
+
+        fun goToPage(target: Int) {
+            val clamped = target.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+            scope.launch { pagerState.animateScrollToPage(clamped) }
+        }
+
+        fun jumpToChapter(chapterIdx: Int) {
+            val targetPage = when {
+                isPdf -> chapterIdx
+                isPagedText -> pages.indexOfFirst { it.chapterIndex == chapterIdx }.takeIf { it >= 0 } ?: 0
+                else -> chapterIdx
+            }
+            scope.launch {
+                pagerState.scrollToPage(targetPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
+            }
+        }
+
         when {
             book == null || isLoading -> {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
@@ -165,25 +321,80 @@ fun BookReaderScreen(
                 }
             }
             isPdf -> {
-                PdfPageViewer(
-                    filePath = book!!.filePath,
-                    pageIndex = currentIndex,
-                    onTapCenter = { showControls = !showControls }
-                )
+                var isPdfZoomed by remember { mutableStateOf(false) }
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = !isPdfZoomed,
+                    beyondViewportPageCount = 1,
+                    modifier = Modifier.fillMaxSize()
+                ) { pageIdx ->
+                    PdfSinglePageCanvas(
+                        filePath = book!!.filePath,
+                        pageIndex = pageIdx,
+                        isCurrentPage = pagerState.currentPage == pageIdx,
+                        onZoomChanged = { zoomed ->
+                            if (pagerState.currentPage == pageIdx) {
+                                isPdfZoomed = zoomed
+                            }
+                        },
+                        onTapZone = { zone ->
+                            when (zone) {
+                                TapZone.LEFT -> if (pagerState.currentPage > 0) goToPage(pagerState.currentPage - 1)
+                                TapZone.RIGHT -> if (pagerState.currentPage < totalPages - 1) goToPage(pagerState.currentPage + 1)
+                                TapZone.CENTER -> showControls = !showControls
+                            }
+                        }
+                    )
+                }
+            }
+            isPagedText -> {
+                HorizontalPager(
+                    state = pagerState,
+                    beyondViewportPageCount = 1,
+                    modifier = Modifier.fillMaxSize()
+                ) { pageIdx ->
+                    val page = pages.getOrNull(pageIdx)
+                    if (page != null) {
+                        PagedBookCanvas(
+                            page = page,
+                            totalPages = totalPages,
+                            fontSizeSp = settings.fontSizeSp,
+                            lineHeightMultiplier = settings.lineHeightMultiplier,
+                            horizontalMarginDp = settings.horizontalMarginDp,
+                            fontFamily = fontFamily,
+                            textColor = textColor,
+                            secondaryColor = secondaryColor,
+                            onTapZone = { zone ->
+                                when (zone) {
+                                    TapZone.LEFT -> if (pagerState.currentPage > 0) goToPage(pagerState.currentPage - 1)
+                                    TapZone.RIGHT -> if (pagerState.currentPage < totalPages - 1) goToPage(pagerState.currentPage + 1)
+                                    TapZone.CENTER -> showControls = !showControls
+                                }
+                            }
+                        )
+                    }
+                }
             }
             else -> {
-                val chapter = parsedBook?.chapters?.getOrNull(currentIndex)
-                if (chapter != null) {
-                    ChapterContentView(
-                        chapter = chapter,
-                        fontSizeSp = settings.fontSizeSp,
-                        lineHeightMultiplier = settings.lineHeightMultiplier,
-                        horizontalMarginDp = settings.horizontalMarginDp,
-                        fontFamily = settings.font.toComposeFontFamily(),
-                        textColor = textColor,
-                        secondaryColor = secondaryColor,
-                        onTap = { showControls = !showControls }
-                    )
+                // Scroll mode: each chapter scrolls vertically AND you can swipe horizontally between chapters!
+                HorizontalPager(
+                    state = pagerState,
+                    beyondViewportPageCount = 1,
+                    modifier = Modifier.fillMaxSize()
+                ) { chapterIdx ->
+                    val chapter = chapters.getOrNull(chapterIdx)
+                    if (chapter != null) {
+                        ScrollChapterView(
+                            chapter = chapter,
+                            fontSizeSp = settings.fontSizeSp,
+                            lineHeightMultiplier = settings.lineHeightMultiplier,
+                            horizontalMarginDp = settings.horizontalMarginDp,
+                            fontFamily = fontFamily,
+                            textColor = textColor,
+                            secondaryColor = secondaryColor,
+                            onTap = { showControls = !showControls }
+                        )
+                    }
                 }
             }
         }
@@ -216,8 +427,7 @@ fun BookReaderScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (isPdf) "Page ${currentIndex + 1} of $totalUnits"
-                            else parsedBook?.chapters?.getOrNull(currentIndex)?.title ?: "Chapter ${currentIndex + 1}",
+                            text = currentSubtitle,
                             style = MaterialTheme.typography.labelSmall,
                             color = secondaryColor,
                             maxLines = 1,
@@ -229,11 +439,14 @@ fun BookReaderScreen(
                     IconButton(
                         onClick = {
                             val currentBook = book ?: return@IconButton
-                            val title = if (isPdf) "Page ${currentIndex + 1}"
-                            else parsedBook?.chapters?.getOrNull(currentIndex)?.title ?: "Chapter ${currentIndex + 1}"
-                            val excerpt = if (isPdf) "Bookmarked PDF page ${currentIndex + 1}"
-                            else parsedBook?.chapters?.getOrNull(currentIndex)?.paragraphs?.firstOrNull().orEmpty()
-                            viewModel.addBookmark(currentBook.id, currentIndex, title, excerpt)
+                            val title = if (isPdf) "Page ${pagerState.currentPage + 1}"
+                            else currentSubtitle
+                            val excerpt = when {
+                                isPdf -> "Bookmarked PDF page ${pagerState.currentPage + 1}"
+                                isPagedText -> pages.getOrNull(pagerState.currentPage)?.paragraphs?.firstOrNull().orEmpty()
+                                else -> chapters.getOrNull(pagerState.currentPage)?.paragraphs?.firstOrNull().orEmpty()
+                            }
+                            viewModel.addBookmark(currentBook.id, currentChapterIndex, title, excerpt)
                         }
                     ) {
                         Icon(Icons.Default.BookmarkAdd, contentDescription = "Add Bookmark")
@@ -265,13 +478,17 @@ fun BookReaderScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    if (totalUnits > 1) {
+                    if (totalPages > 1) {
                         Slider(
-                            value = currentIndex.toFloat(),
-                            onValueChange = { currentIndex = it.roundToInt().coerceIn(0, totalUnits - 1) },
-                            valueRange = 0f..(totalUnits - 1).toFloat()
+                            value = pagerState.currentPage.toFloat(),
+                            onValueChange = { target ->
+                                val idx = target.roundToInt().coerceIn(0, totalPages - 1)
+                                scope.launch { pagerState.scrollToPage(idx) }
+                            },
+                            valueRange = 0f..(totalPages - 1).toFloat()
                         )
                     }
                     Row(
@@ -280,83 +497,170 @@ fun BookReaderScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         IconButton(
-                            onClick = { if (currentIndex > 0) currentIndex-- },
-                            enabled = currentIndex > 0
+                            onClick = { goToPage(pagerState.currentPage - 1) },
+                            enabled = pagerState.currentPage > 0
                         ) {
                             Icon(
                                 Icons.AutoMirrored.Filled.NavigateBefore,
                                 contentDescription = "Previous",
-                                tint = if (currentIndex > 0) textColor else secondaryColor.copy(alpha = 0.4f)
+                                tint = if (pagerState.currentPage > 0) textColor else secondaryColor.copy(alpha = 0.4f)
                             )
                         }
+                        val unitLabel = if (isPdf || isPagedText) "Page" else "Chapter"
+                        val pct = (((pagerState.currentPage + 1f) / totalPages.toFloat()) * 100f).roundToInt()
                         Text(
-                            text = "${if (isPdf) "Page" else "Chapter"} ${currentIndex + 1} / $totalUnits (${(((currentIndex + 1f) / totalUnits) * 100).roundToInt()}%)",
+                            text = "$unitLabel ${pagerState.currentPage + 1} / $totalPages ($pct%)",
                             style = MaterialTheme.typography.labelMedium,
                             color = textColor
                         )
                         IconButton(
-                            onClick = { if (currentIndex < totalUnits - 1) currentIndex++ },
-                            enabled = currentIndex < totalUnits - 1
+                            onClick = { goToPage(pagerState.currentPage + 1) },
+                            enabled = pagerState.currentPage < totalPages - 1
                         ) {
                             Icon(
                                 Icons.AutoMirrored.Filled.NavigateNext,
                                 contentDescription = "Next",
-                                tint = if (currentIndex < totalUnits - 1) textColor else secondaryColor.copy(alpha = 0.4f)
+                                tint = if (pagerState.currentPage < totalPages - 1) textColor else secondaryColor.copy(alpha = 0.4f)
                             )
                         }
                     }
                 }
             }
         }
-    }
 
-    if (showTypographySheet) {
-        ReaderTypographySheet(
-            settings = settings,
-            onDismiss = { showTypographySheet = false },
-            onThemeChange = viewModel::setReaderTheme,
-            onFontChange = viewModel::setReaderFont,
-            onFontSizeChange = viewModel::setFontSize,
-            onLineHeightChange = viewModel::setLineHeight,
-            onMarginChange = viewModel::setHorizontalMargin
-        )
-    }
+        if (showTypographySheet) {
+            ReaderTypographySheet(
+                settings = settings,
+                onDismiss = { showTypographySheet = false },
+                onThemeChange = viewModel::setReaderTheme,
+                onFontChange = viewModel::setReaderFont,
+                onFontSizeChange = viewModel::setFontSize,
+                onLineHeightChange = viewModel::setLineHeight,
+                onMarginChange = viewModel::setHorizontalMargin,
+                onReadingModeChange = viewModel::setReadingMode
+            )
+        }
 
-    if (showTocSheet) {
-        TocAndBookmarksSheet(
-            isPdf = isPdf,
-            totalPdfPages = totalUnits,
-            chapters = parsedBook?.chapters.orEmpty(),
-            currentIndex = currentIndex,
-            bookmarks = bookmarks,
-            onSelectIndex = {
-                currentIndex = it
-                showTocSheet = false
-            },
-            onDeleteBookmark = viewModel::deleteBookmark,
-            onDismiss = { showTocSheet = false }
-        )
+        if (showTocSheet) {
+            TocAndBookmarksSheet(
+                isPdf = isPdf,
+                totalPdfPages = totalPages,
+                chapters = chapters,
+                currentIndex = currentChapterIndex,
+                bookmarks = bookmarks,
+                onSelectIndex = { targetIdx ->
+                    jumpToChapter(targetIdx)
+                    showTocSheet = false
+                },
+                onDeleteBookmark = viewModel::deleteBookmark,
+                onDismiss = { showTocSheet = false }
+            )
+        }
+    }
+}
+
+private enum class TapZone { LEFT, CENTER, RIGHT }
+
+@Composable
+private fun PagedBookCanvas(
+    page: BookPage,
+    totalPages: Int,
+    fontSizeSp: Float,
+    lineHeightMultiplier: Float,
+    horizontalMarginDp: Int,
+    fontFamily: FontFamily,
+    textColor: Color,
+    secondaryColor: Color,
+    onTapZone: (TapZone) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val width = size.width.toFloat().coerceAtLeast(1f)
+                    val zone = when {
+                        offset.x < width * 0.25f -> TapZone.LEFT
+                        offset.x > width * 0.75f -> TapZone.RIGHT
+                        else -> TapZone.CENTER
+                    }
+                    onTapZone(zone)
+                }
+            }
+            .padding(horizontal = horizontalMarginDp.dp)
+            .padding(top = 24.dp, bottom = 12.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (page.showChapterHeader) {
+                Text(
+                    text = page.chapterTitle,
+                    fontSize = (fontSizeSp + 5f).sp,
+                    lineHeight = ((fontSizeSp + 5f) * 1.25f).sp,
+                    fontFamily = fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = textColor
+                )
+                HorizontalDivider(color = secondaryColor.copy(alpha = 0.25f))
+            }
+
+            for (paragraph in page.paragraphs) {
+                val isQuote = paragraph.startsWith("“") && paragraph.endsWith("”")
+                Text(
+                    text = paragraph,
+                    fontSize = fontSizeSp.sp,
+                    lineHeight = (fontSizeSp * lineHeightMultiplier).sp,
+                    fontFamily = fontFamily,
+                    color = if (isQuote) secondaryColor else textColor,
+                    modifier = if (isQuote) Modifier.padding(start = 12.dp) else Modifier
+                )
+            }
+        }
+
+        // Subtle e-reader footer (visible even when HUD is hidden)
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = page.chapterTitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = secondaryColor.copy(alpha = 0.75f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            val pct = (((page.pageIndex + 1f) / totalPages.toFloat()) * 100f).roundToInt()
+            Text(
+                text = "  ${page.pageIndex + 1} / $totalPages • $pct%",
+                style = MaterialTheme.typography.labelSmall,
+                color = secondaryColor.copy(alpha = 0.75f)
+            )
+        }
     }
 }
 
 @Composable
-private fun ChapterContentView(
+private fun ScrollChapterView(
     chapter: BookChapter,
     fontSizeSp: Float,
     lineHeightMultiplier: Float,
     horizontalMarginDp: Int,
-    fontFamily: androidx.compose.ui.text.font.FontFamily,
+    fontFamily: FontFamily,
     textColor: Color,
     secondaryColor: Color,
     onTap: () -> Unit
 ) {
-    val listState = rememberLazyListState()
-    LaunchedEffect(chapter.index) {
-        listState.scrollToItem(0)
-    }
-
     LazyColumn(
-        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(Unit) {
@@ -398,20 +702,32 @@ private fun ChapterContentView(
 }
 
 @Composable
-private fun PdfPageViewer(
+private fun PdfSinglePageCanvas(
     filePath: String,
     pageIndex: Int,
-    onTapCenter: () -> Unit
+    isCurrentPage: Boolean,
+    onZoomChanged: (Boolean) -> Unit,
+    onTapZone: (TapZone) -> Unit
 ) {
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
 
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage && scale != 1f) {
+            scale = 1f
+            offsetX = 0f
+            offsetY = 0f
+        }
+        onZoomChanged(scale > 1.02f)
+    }
+
     LaunchedEffect(filePath, pageIndex) {
         scale = 1f
         offsetX = 0f
         offsetY = 0f
+        onZoomChanged(false)
         val rendered = withContext(Dispatchers.IO) {
             runCatching {
                 val file = File(filePath)
@@ -445,21 +761,51 @@ private fun PdfPageViewer(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(Unit) {
-                detectTapGestures(onTap = { onTapCenter() })
-            }
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val newScale = (scale * zoom).coerceIn(1f, 3.5f)
-                    scale = newScale
-                    if (newScale > 1f) {
-                        offsetX += pan.x
-                        offsetY += pan.y
-                    } else {
-                        offsetX = 0f
-                        offsetY = 0f
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.02f) {
+                            scale = 1f
+                            offsetX = 0f
+                            offsetY = 0f
+                            onZoomChanged(false)
+                        } else {
+                            scale = 2.2f
+                            onZoomChanged(true)
+                        }
+                    },
+                    onTap = { offset ->
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val zone = when {
+                            offset.x < width * 0.25f -> TapZone.LEFT
+                            offset.x > width * 0.75f -> TapZone.RIGHT
+                            else -> TapZone.CENTER
+                        }
+                        onTapZone(zone)
                     }
+                )
+            }
+            .then(
+                // Only attach pan/zoom transform gestures when zoomed in so HorizontalPager receives smooth swipes at 1x!
+                if (scale > 1.02f) {
+                    Modifier.pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 3.5f)
+                            scale = newScale
+                            if (newScale > 1.02f) {
+                                offsetX += pan.x
+                                offsetY += pan.y
+                                onZoomChanged(true)
+                            } else {
+                                offsetX = 0f
+                                offsetY = 0f
+                                onZoomChanged(false)
+                            }
+                        }
+                    }
+                } else {
+                    Modifier
                 }
-            },
+            ),
         contentAlignment = Alignment.Center
     ) {
         val currentBmp = bitmap

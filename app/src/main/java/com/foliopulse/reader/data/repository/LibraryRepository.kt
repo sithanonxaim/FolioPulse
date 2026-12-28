@@ -118,9 +118,16 @@ class LibraryRepository(
         }
     }
 
-    suspend fun updateProgress(bookId: Long, chapterIndex: Int, scrollOffset: Int, totalChapters: Int) {
+    suspend fun updateProgress(
+        bookId: Long,
+        chapterIndex: Int,
+        scrollOffset: Int,
+        totalChapters: Int,
+        progressPercentOverride: Int? = null
+    ) {
         val safeTotal = totalChapters.coerceAtLeast(1)
-        val percent = (((chapterIndex + 1).toFloat() / safeTotal.toFloat()) * 100f).toInt().coerceIn(0, 100)
+        val percent = progressPercentOverride?.coerceIn(0, 100)
+            ?: (((chapterIndex + 1).toFloat() / safeTotal.toFloat()) * 100f).toInt().coerceIn(0, 100)
         bookDao.updateReadingProgress(
             bookId = bookId,
             chapter = chapterIndex.coerceIn(0, safeTotal - 1),

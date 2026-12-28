@@ -15,6 +15,7 @@ import com.foliopulse.reader.data.model.ParsedBook
 import com.foliopulse.reader.data.model.ReaderFont
 import com.foliopulse.reader.data.model.ReaderSettings
 import com.foliopulse.reader.data.model.ReaderTheme
+import com.foliopulse.reader.data.model.ReadingMode
 import com.foliopulse.reader.data.preferences.ReaderPreferencesRepository
 import com.foliopulse.reader.data.repository.LibraryRepository
 import com.foliopulse.reader.data.repository.NewsRepository
@@ -146,9 +147,15 @@ class MainViewModel(
 
     suspend fun loadParsedBook(book: BookEntity): Result<ParsedBook> = libraryRepository.loadParsedBook(book)
 
-    fun updateBookProgress(bookId: Long, chapterIndex: Int, scrollOffset: Int, totalChapters: Int) {
+    fun updateBookProgress(
+        bookId: Long,
+        chapterIndex: Int,
+        scrollOffset: Int,
+        totalChapters: Int,
+        progressPercentOverride: Int? = null
+    ) {
         viewModelScope.launch {
-            libraryRepository.updateProgress(bookId, chapterIndex, scrollOffset, totalChapters)
+            libraryRepository.updateProgress(bookId, chapterIndex, scrollOffset, totalChapters, progressPercentOverride)
         }
     }
 
@@ -306,6 +313,10 @@ class MainViewModel(
 
     fun setHorizontalMargin(marginDp: Int) {
         viewModelScope.launch { preferencesRepository.setHorizontalMargin(marginDp) }
+    }
+
+    fun setReadingMode(mode: ReadingMode) {
+        viewModelScope.launch { preferencesRepository.setReadingMode(mode) }
     }
 
     fun setAmazonRegion(region: AmazonRegion) {

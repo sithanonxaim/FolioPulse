@@ -79,12 +79,24 @@ enum class AmazonRegion(val label: String, val cloudReaderUrl: String) {
     }
 }
 
+enum class ReadingMode(val displayName: String) {
+    PAGED("Swipe Pages"),
+    SCROLL("Scroll");
+
+    companion object {
+        fun fromString(value: String): ReadingMode {
+            return entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: PAGED
+        }
+    }
+}
+
 data class ReaderSettings(
     val theme: ReaderTheme = ReaderTheme.SEPIA,
     val font: ReaderFont = ReaderFont.SERIF,
     val fontSizeSp: Float = 18f,
     val lineHeightMultiplier: Float = 1.6f,
     val horizontalMarginDp: Int = 20,
+    val readingMode: ReadingMode = ReadingMode.PAGED,
     val amazonRegion: AmazonRegion = AmazonRegion.US,
     val kindleDesktopMode: Boolean = false,
     val kindleTintMode: String = "NONE" // NONE, SEPIA, DIM

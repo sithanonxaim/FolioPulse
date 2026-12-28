@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.foliopulse.reader.data.model.ReaderFont
 import com.foliopulse.reader.data.model.ReaderSettings
 import com.foliopulse.reader.data.model.ReaderTheme
+import com.foliopulse.reader.data.model.ReadingMode
 import kotlin.math.roundToInt
 
 fun ReaderFont.toComposeFontFamily(): FontFamily = when (this) {
@@ -49,7 +50,8 @@ fun ReaderTypographySheet(
     onFontChange: (ReaderFont) -> Unit,
     onFontSizeChange: (Float) -> Unit,
     onLineHeightChange: (Float) -> Unit,
-    onMarginChange: (Int) -> Unit
+    onMarginChange: (Int) -> Unit,
+    onReadingModeChange: ((ReadingMode) -> Unit)? = null
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -57,12 +59,35 @@ fun ReaderTypographySheet(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
                 text = "Reading Appearance",
                 style = MaterialTheme.typography.titleLarge
             )
+
+            if (onReadingModeChange != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Page Navigation",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ReadingMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.readingMode == mode,
+                                onClick = { onReadingModeChange(mode) },
+                                label = { Text(mode.displayName) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
 
             // Theme Swatches
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
