@@ -78,6 +78,26 @@ object EbookParser {
             opfDoc.selectFirst("dc|description, description")?.text().orEmpty()
         ).text().trim()
 
+        // Extract series metadata (Calibre EPUB 2 + EPUB 3 belongs-to-collection)
+        var metaSeriesName = opfDoc.selectFirst("meta[name=calibre:series]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+        var metaSeriesIndex = opfDoc.selectFirst("meta[name=calibre:series_index]")?.attr("content")?.trim()?.toDoubleOrNull()
+
+        if (metaSeriesName == null) {
+            val collectionEl = opfDoc.selectFirst("meta[property=belongs-to-collection]")
+            if (collectionEl != null) {
+                metaSeriesName = collectionEl.text().trim().takeIf { it.isNotBlank() }
+                val colId = collectionEl.attr("id").trim()
+                if (metaSeriesIndex == null && colId.isNotBlank()) {
+                    metaSeriesIndex = opfDoc.selectFirst("meta[refines=#$colId][property=group-position]")
+                        ?.text()?.trim()?.toDoubleOrNull()
+                }
+            }
+        }
+        if (metaSeriesIndex == null) {
+            metaSeriesIndex = opfDoc.selectFirst("meta[property=group-position]")
+                ?.text()?.trim()?.toDoubleOrNull()
+        }
+
         // Manifest id -> href
         val manifest = mutableMapOf<String, String>()
         var ncxPath: String? = null
@@ -151,7 +171,9 @@ object EbookParser {
             description = description,
             chapters = chapters.ifEmpty {
                 listOf(BookChapter(0, "Chapter 1", listOf("No readable chapters found in this EPUB.")))
-            }
+            },
+            seriesName = metaSeriesName,
+            seriesIndex = metaSeriesIndex
         )
     }
 

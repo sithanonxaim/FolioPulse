@@ -17,16 +17,22 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CollectionsBookmark
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -34,10 +40,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -60,7 +69,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.foliopulse.reader.data.db.BookEntity
+import com.foliopulse.reader.data.ebook.SeriesDetector
 import com.foliopulse.reader.ui.MainViewModel
+
+private const val FILTER_ALL = "__ALL__"
+private const val FILTER_STANDALONE = "__STANDALONE__"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -70,8 +83,12 @@ fun LibraryScreen(
     onOpenKindleTab: () -> Unit
 ) {
     val books by viewModel.books.collectAsState()
+    val folderImportStatus by viewModel.folderImportStatus.collectAsState()
+
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
+    var selectedSeriesFilter by remember { mutableStateOf(FILTER_ALL) }
+    var showImportSheet by remember { mutableStateOf(false) }
     var bookToDelete by remember { mutableStateOf<BookEntity?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -82,14 +99,76 @@ fun LibraryScreen(
         }
     }
 
-    val filteredBooks = remember(books, searchQuery) {
-        val q = searchQuery.trim()
-        if (q.isBlank()) books
-        else books.filter {
-            it.title.contains(q, ignoreCase = true) ||
-                it.author.contains(q, ignoreCase = true) ||
-                it.format.contains(q, ignoreCase = true)
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            viewModel.importFolder(treeUri)
         }
+    }
+
+    fun launchSingleBookPicker() {
+        filePicker.launch(
+            arrayOf(
+                "application/epub+zip",
+                "application/pdf",
+                "text/plain",
+                "text/markdown",
+                "text/html",
+                "application/octet-stream"
+            )
+        )
+    }
+
+    // Group series and standalone books with strict sequence order inside every series
+    val allSeriesNames = remember(books) {
+        books.mapNotNull { it.seriesName?.takeIf(String::isNotBlank) }
+            .distinct()
+            .sortedWith { a, b -> SeriesDetector.compareNatural(a, b) }
+    }
+
+    // Reset filter if the selected series was deleted
+    val activeFilter = if (
+        selectedSeriesFilter != FILTER_ALL &&
+        selectedSeriesFilter != FILTER_STANDALONE &&
+        selectedSeriesFilter !in allSeriesNames
+    ) {
+        FILTER_ALL
+    } else {
+        selectedSeriesFilter
+    }
+
+    val filteredBooks = remember(books, searchQuery, activeFilter) {
+        val q = searchQuery.trim()
+        books.filter { book ->
+            val matchesFilter = when (activeFilter) {
+                FILTER_ALL -> true
+                FILTER_STANDALONE -> book.seriesName.isNullOrBlank()
+                else -> book.seriesName.equals(activeFilter, ignoreCase = true)
+            }
+            val matchesSearch = if (q.isBlank()) {
+                true
+            } else {
+                book.title.contains(q, ignoreCase = true) ||
+                    book.author.contains(q, ignoreCase = true) ||
+                    book.format.contains(q, ignoreCase = true) ||
+                    (book.seriesName?.contains(q, ignoreCase = true) == true)
+            }
+            matchesFilter && matchesSearch
+        }
+    }
+
+    val seriesGroups = remember(filteredBooks) {
+        filteredBooks
+            .filter { !it.seriesName.isNullOrBlank() }
+            .groupBy { it.seriesName!! }
+            .entries
+            .sortedWith { a, b -> SeriesDetector.compareNatural(a.key, b.key) }
+            .map { (name, list) -> name to SeriesDetector.sortBooksInSeries(list) }
+    }
+
+    val standaloneBooks = remember(filteredBooks) {
+        filteredBooks.filter { it.seriesName.isNullOrBlank() }
     }
 
     val continueReadingBook = remember(books) {
@@ -102,14 +181,28 @@ fun LibraryScreen(
                 title = {
                     Column {
                         Text("FolioPulse Library", style = MaterialTheme.typography.titleLarge)
+                        val seriesCountText = if (allSeriesNames.isNotEmpty()) {
+                            " • ${allSeriesNames.size} series"
+                        } else {
+                            ""
+                        }
                         Text(
-                            "${books.size} local book(s) • EPUB, PDF, MD, TXT",
+                            "${books.size} book(s)$seriesCountText • EPUB, PDF, MD, TXT",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { folderPicker.launch(null) },
+                        enabled = folderImportStatus == null
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CreateNewFolder,
+                            contentDescription = "Import folder"
+                        )
+                    }
                     IconButton(onClick = {
                         showSearch = !showSearch
                         if (!showSearch) searchQuery = ""
@@ -124,20 +217,9 @@ fun LibraryScreen(
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = {
-                    filePicker.launch(
-                        arrayOf(
-                            "application/epub+zip",
-                            "application/pdf",
-                            "text/plain",
-                            "text/markdown",
-                            "text/html",
-                            "application/octet-stream"
-                        )
-                    )
-                },
+                onClick = { showImportSheet = true },
                 icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                text = { Text("Import Book") }
+                text = { Text("Import") }
             )
         }
     ) { innerPadding ->
@@ -150,12 +232,40 @@ fun LibraryScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // Live Folder Import Progress Banner
+            if (folderImportStatus != null) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = folderImportStatus!!,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            }
+
             if (showSearch) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search title, author, or format…") },
+                        placeholder = { Text("Search title, series, author, or format…") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -163,14 +273,14 @@ fun LibraryScreen(
             }
 
             // Quick Kindle Cloud Reader shortcut card
-            if (searchQuery.isBlank()) {
+            if (searchQuery.isBlank() && activeFilter == FILTER_ALL) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     KindleQuickBanner(onOpenKindleTab = onOpenKindleTab)
                 }
             }
 
             // Continue Reading Hero Card
-            if (continueReadingBook != null && searchQuery.isBlank()) {
+            if (continueReadingBook != null && searchQuery.isBlank() && activeFilter == FILTER_ALL) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     ContinueReadingCard(
                         book = continueReadingBook,
@@ -179,12 +289,45 @@ fun LibraryScreen(
                 }
             }
 
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Text(
-                    text = if (searchQuery.isBlank()) "Your Bookshelf" else "Search Results (${filteredBooks.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
+            // Series filter strip (shown whenever at least 1 series exists)
+            if (allSeriesNames.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        item {
+                            FilterChip(
+                                selected = activeFilter == FILTER_ALL,
+                                onClick = { selectedSeriesFilter = FILTER_ALL },
+                                label = { Text("All (${books.size})") }
+                            )
+                        }
+                        items(allSeriesNames) { seriesName ->
+                            FilterChip(
+                                selected = activeFilter == seriesName,
+                                onClick = { selectedSeriesFilter = seriesName },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.CollectionsBookmark,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = { Text(seriesName) }
+                            )
+                        }
+                        if (books.any { it.seriesName.isNullOrBlank() }) {
+                            item {
+                                FilterChip(
+                                    selected = activeFilter == FILTER_STANDALONE,
+                                    onClick = { selectedSeriesFilter = FILTER_STANDALONE },
+                                    label = { Text("Standalone") }
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (filteredBooks.isEmpty()) {
@@ -207,20 +350,116 @@ fun LibraryScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Tap Import Book to add EPUB, PDF, Markdown, or TXT files.",
+                            text = "Tap Import to add a single book or an entire book series folder.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
             } else {
-                items(filteredBooks, key = { it.id }) { book ->
-                    BookGridCard(
-                        book = book,
-                        onClick = { onOpenBook(book.id) },
-                        onDeleteClick = { bookToDelete = book }
-                    )
+                // Render each Book Series in strict reading sequence (#1, #2, #3...)
+                for ((seriesName, orderedBooks) in seriesGroups) {
+                    item(
+                        key = "series_header_$seriesName",
+                        span = { GridItemSpan(maxLineSpan) }
+                    ) {
+                        SeriesSectionHeader(
+                            seriesName = seriesName,
+                            bookCount = orderedBooks.size
+                        )
+                    }
+
+                    items(orderedBooks, key = { it.id }) { book ->
+                        val fallbackPos = orderedBooks.indexOf(book) + 1
+                        val badgeText = book.seriesIndex?.let {
+                            "#${SeriesDetector.formatSeriesIndex(it)}"
+                        } ?: "#$fallbackPos"
+                        BookGridCard(
+                            book = book,
+                            sequenceBadge = badgeText,
+                            onClick = { onOpenBook(book.id) },
+                            onDeleteClick = { bookToDelete = book }
+                        )
+                    }
                 }
+
+                // Render Standalone Books
+                if (standaloneBooks.isNotEmpty()) {
+                    item(
+                        key = "standalone_header",
+                        span = { GridItemSpan(maxLineSpan) }
+                    ) {
+                        Text(
+                            text = when {
+                                searchQuery.isNotBlank() && seriesGroups.isEmpty() ->
+                                    "Search Results (${standaloneBooks.size})"
+                                seriesGroups.isNotEmpty() -> "Standalone Books"
+                                else -> "Your Bookshelf"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+
+                    items(standaloneBooks, key = { it.id }) { book ->
+                        BookGridCard(
+                            book = book,
+                            sequenceBadge = null,
+                            onClick = { onOpenBook(book.id) },
+                            onDeleteClick = { bookToDelete = book }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showImportSheet) {
+        ModalBottomSheet(onDismissRequest = { showImportSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 28.dp)
+            ) {
+                Text(
+                    text = "Import to Library",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                )
+                ListItem(
+                    headlineContent = { Text("Import Folder / Book Series", fontWeight = FontWeight.SemiBold) },
+                    supportingContent = {
+                        Text("Scans a folder & subfolders for EPUB, PDF, MD, HTML, and TXT files and orders book series automatically")
+                    },
+                    leadingContent = {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        showImportSheet = false
+                        folderPicker.launch(null)
+                    }
+                )
+                ListItem(
+                    headlineContent = { Text("Import Single Book", fontWeight = FontWeight.SemiBold) },
+                    supportingContent = {
+                        Text("Pick an individual EPUB, PDF, Markdown, HTML, or TXT file")
+                    },
+                    leadingContent = {
+                        Icon(
+                            imageVector = Icons.Default.Description,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        showImportSheet = false
+                        launchSingleBookPicker()
+                    }
+                )
             }
         }
     }
@@ -245,6 +484,42 @@ fun LibraryScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun SeriesSectionHeader(seriesName: String, bookCount: Int) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                imageVector = Icons.Default.CollectionsBookmark,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = seriesName,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "$bookCount book(s) • In order",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }
@@ -288,6 +563,11 @@ private fun KindleQuickBanner(onOpenKindleTab: () -> Unit) {
 
 @Composable
 private fun ContinueReadingCard(book: BookEntity, onClick: () -> Unit) {
+    val seriesLabel = book.seriesName?.takeIf { it.isNotBlank() }?.let { name ->
+        val num = book.seriesIndex?.let { " • Book #${SeriesDetector.formatSeriesIndex(it)}" }.orEmpty()
+        "$name$num"
+    }
+
     Card(
         onClick = onClick,
         shape = RoundedCornerShape(16.dp),
@@ -306,19 +586,22 @@ private fun ContinueReadingCard(book: BookEntity, onClick: () -> Unit) {
                 title = book.title,
                 format = book.format,
                 colorHex = book.coverColorHex,
+                sequenceBadge = book.seriesIndex?.let { "#${SeriesDetector.formatSeriesIndex(it)}" },
                 modifier = Modifier
                     .width(74.dp)
                     .height(106.dp)
             )
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
-                    text = "CONTINUE READING",
+                    text = seriesLabel?.uppercase() ?: "CONTINUE READING",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.secondary,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = book.title,
@@ -354,6 +637,7 @@ private fun ContinueReadingCard(book: BookEntity, onClick: () -> Unit) {
 @Composable
 private fun BookGridCard(
     book: BookEntity,
+    sequenceBadge: String?,
     onClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
@@ -369,6 +653,7 @@ private fun BookGridCard(
                     title = book.title,
                     format = book.format,
                     colorHex = book.coverColorHex,
+                    sequenceBadge = sequenceBadge,
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(0.72f)
@@ -421,6 +706,7 @@ private fun BookCoverArt(
     title: String,
     format: String,
     colorHex: Long,
+    sequenceBadge: String? = null,
     modifier: Modifier = Modifier
 ) {
     val baseColor = Color(colorHex)
@@ -441,18 +727,36 @@ private fun BookCoverArt(
                 .fillMaxSize()
                 .background(Color.White.copy(alpha = 0.22f))
         )
-        Text(
-            text = format,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.9f),
-            fontWeight = FontWeight.Bold,
+        Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(start = 8.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(Color.Black.copy(alpha = 0.25f))
-                .padding(horizontal = 6.dp, vertical = 2.dp)
-        )
+                .padding(start = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (!sequenceBadge.isNullOrBlank()) {
+                Text(
+                    text = sequenceBadge,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF1A1C1E),
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xFFF4D35E))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Text(
+                text = format,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.9f),
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.25f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
         Text(
             text = title,
             style = MaterialTheme.typography.labelMedium.copy(

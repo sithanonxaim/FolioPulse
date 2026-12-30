@@ -19,7 +19,10 @@ data class BookEntity(
     val currentScrollOffset: Int = 0,
     val progressPercent: Int = 0,
     val addedAt: Long = System.currentTimeMillis(),
-    val lastOpenedAt: Long = 0
+    val lastOpenedAt: Long = 0,
+    val seriesName: String? = null,
+    val seriesIndex: Double? = null,
+    val originalFileName: String = ""
 )
 
 @Entity(

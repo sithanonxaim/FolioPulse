@@ -22,6 +22,16 @@ interface BookDao {
     @Query("SELECT COUNT(*) FROM books")
     suspend fun getBookCount(): Int
 
+    @Query(
+        """
+        SELECT * FROM books 
+        WHERE (originalFileName != '' AND originalFileName = :originalFileName AND IFNULL(seriesName, '') = IFNULL(:seriesName, ''))
+           OR (title = :title AND format = :format AND IFNULL(seriesName, '') = IFNULL(:seriesName, ''))
+        LIMIT 1
+        """
+    )
+    suspend fun findExistingBook(originalFileName: String, title: String, format: String, seriesName: String?): BookEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBook(book: BookEntity): Long
 

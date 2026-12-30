@@ -79,6 +79,9 @@ class MainViewModel(
     private val _isAddingFeed = MutableStateFlow(false)
     val isAddingFeed: StateFlow<Boolean> = _isAddingFeed.asStateFlow()
 
+    private val _folderImportStatus = MutableStateFlow<String?>(null)
+    val folderImportStatus: StateFlow<String?> = _folderImportStatus.asStateFlow()
+
     @OptIn(ExperimentalCoroutinesApi::class)
     private val rawArticles: Flow<List<ArticleEntity>> = _selectedNewsFilter.flatMapLatest { filter ->
         when (filter) {
@@ -126,11 +129,52 @@ class MainViewModel(
         viewModelScope.launch {
             libraryRepository.importBookFromUri(uri)
                 .onSuccess { book ->
-                    _statusMessage.value = "Imported “${book.title}” (${book.format})"
+                    if (book != null) {
+                        val seriesSuffix = book.seriesName?.let { s ->
+                            val idxStr = book.seriesIndex?.let { " #${com.foliopulse.reader.data.ebook.SeriesDetector.formatSeriesIndex(it)}" }.orEmpty()
+                            " • $s$idxStr"
+                        }.orEmpty()
+                        _statusMessage.value = "Imported “${book.title}” (${book.format}$seriesSuffix)"
+                    }
                 }
                 .onFailure { err ->
                     _statusMessage.value = "Import failed: ${err.message ?: "Unsupported file"}"
                 }
+        }
+    }
+
+    fun importFolder(treeUri: Uri) {
+        if (_folderImportStatus.value != null) return
+        viewModelScope.launch {
+            _folderImportStatus.value = "Scanning folder for books…"
+            try {
+                libraryRepository.importFolderFromTreeUri(treeUri) { processed, total, name ->
+                    _folderImportStatus.value = "Importing $processed/$total: $name"
+                }.onSuccess { result ->
+                    _statusMessage.value = when {
+                        result.totalFound == 0 ->
+                            "No EPUB, PDF, MD, HTML, or TXT books found in “${result.folderName}”."
+                        result.importedCount == 0 && result.skippedDuplicates > 0 ->
+                            "All ${result.skippedDuplicates} book(s) in “${result.folderName}” are already in your library."
+                        else -> buildString {
+                            append("Imported ${result.importedCount} book(s) from “${result.folderName}”")
+                            if (result.detectedSeriesNames.isNotEmpty()) {
+                                append(" (${result.detectedSeriesNames.joinToString(", ")})")
+                            }
+                            if (result.skippedDuplicates > 0) {
+                                append(" • ${result.skippedDuplicates} already imported")
+                            }
+                            if (result.failedCount > 0) {
+                                append(" • ${result.failedCount} failed")
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    _statusMessage.value = "Folder import failed: ${err.message ?: "Could not read folder"}"
+                }
+            } finally {
+                _folderImportStatus.value = null
+            }
         }
     }
 

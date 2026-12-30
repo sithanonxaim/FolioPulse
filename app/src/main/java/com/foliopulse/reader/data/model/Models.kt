@@ -22,6 +22,12 @@ enum class BookFormat(val label: String, val extensions: List<String>) {
     HTML("HTML", listOf("html", "htm"));
 
     companion object {
+        fun isSupportedFilename(filename: String): Boolean {
+            val ext = filename.substringAfterLast('.', "").lowercase()
+            if (ext.isBlank() || ext == filename.lowercase()) return false
+            return entries.any { ext in it.extensions }
+        }
+
         fun fromFilename(filename: String): BookFormat {
             val ext = filename.substringAfterLast('.', "").lowercase()
             return entries.firstOrNull { ext in it.extensions } ?: TXT
@@ -112,5 +118,7 @@ data class ParsedBook(
     val title: String,
     val author: String,
     val description: String,
-    val chapters: List<BookChapter>
+    val chapters: List<BookChapter>,
+    val seriesName: String? = null,
+    val seriesIndex: Double? = null
 )
