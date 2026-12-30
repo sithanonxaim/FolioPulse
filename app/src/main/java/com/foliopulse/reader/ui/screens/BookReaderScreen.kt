@@ -18,11 +18,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -76,11 +79,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.foliopulse.reader.data.db.BookmarkEntity
 import com.foliopulse.reader.data.ebook.BookPage
 import com.foliopulse.reader.data.ebook.BookPaginator
+import com.foliopulse.reader.data.ebook.MeasuredLineBlock
+import com.foliopulse.reader.data.ebook.TextBlockMeasurer
 import com.foliopulse.reader.data.model.BookChapter
 import com.foliopulse.reader.data.model.BookFormat
 import com.foliopulse.reader.data.model.ParsedBook
@@ -143,43 +149,77 @@ fun BookReaderScreen(
         val density = LocalDensity.current
         val textMeasurer = rememberTextMeasurer()
         val fontFamily = settings.font.toComposeFontFamily()
+        val statusBarTopPx = WindowInsets.statusBars.getTop(density)
+        val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
 
-        // Measure exact viewport capacity for accurate pagination
+        val bodyStyle = remember(settings.fontSizeSp, settings.lineHeightMultiplier, fontFamily) {
+            TextStyle(
+                fontSize = settings.fontSizeSp.sp,
+                lineHeight = (settings.fontSizeSp * settings.lineHeightMultiplier).sp,
+                fontFamily = fontFamily
+            )
+        }
+        val headerStyle = remember(settings.fontSizeSp, fontFamily) {
+            TextStyle(
+                fontSize = (settings.fontSizeSp + 5f).sp,
+                lineHeight = ((settings.fontSizeSp + 5f) * 1.25f).sp,
+                fontFamily = fontFamily,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        // Measure exact viewport capacity with Compose TextMeasurer so every page fills down to the footer
         val pages: List<BookPage> = remember(
             parsedBook,
-            maxWidth,
-            maxHeight,
-            settings.fontSizeSp,
-            settings.lineHeightMultiplier,
-            settings.horizontalMarginDp,
-            settings.font
+            constraints.maxWidth,
+            constraints.maxHeight,
+            statusBarTopPx,
+            navBarBottomPx,
+            bodyStyle,
+            headerStyle,
+            settings.horizontalMarginDp
         ) {
             val chapters = parsedBook?.chapters.orEmpty()
             if (chapters.isEmpty() || isPdf) {
                 emptyList()
             } else {
-                val sample = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789"
-                val measured = textMeasurer.measure(
-                    text = sample,
-                    style = TextStyle(
-                        fontSize = settings.fontSizeSp.sp,
-                        fontFamily = fontFamily
+                val horizMarginPx = with(density) { (settings.horizontalMarginDp * 2).dp.roundToPx() }
+                val quoteIndentPx = with(density) { 12.dp.roundToPx() }
+                val bodyWidthPx = (constraints.maxWidth - horizMarginPx).coerceAtLeast(120)
+                val quoteWidthPx = (bodyWidthPx - quoteIndentPx).coerceAtLeast(100)
+
+                // Exact chrome inside PagedBookCanvas: top 14dp + bottom 10dp + spacer 6dp + footer 20dp
+                val chromePx = with(density) { (14.dp + 10.dp + 6.dp + 20.dp).toPx() }
+                val bodyHeightPx = (constraints.maxHeight.toFloat() - statusBarTopPx - navBarBottomPx - chromePx - 2f)
+                    .coerceAtLeast(140f)
+                val paragraphSpacingPx = with(density) { 12.dp.toPx() }
+                val headerExtraPx = with(density) { (12.dp + 1.dp).toPx() }
+
+                val composeMeasurer = TextBlockMeasurer { text, isQuote, isHeader ->
+                    val width = if (isQuote && !isHeader) quoteWidthPx else bodyWidthPx
+                    val style = if (isHeader) headerStyle else bodyStyle
+                    val layout = textMeasurer.measure(
+                        text = text,
+                        style = style,
+                        constraints = Constraints(maxWidth = width)
                     )
+                    val count = layout.lineCount.coerceAtLeast(1)
+                    MeasuredLineBlock(
+                        lineCount = count,
+                        totalHeightPx = layout.size.height.toFloat(),
+                        lineBottomsPx = FloatArray(count) { i -> layout.getLineBottom(i) },
+                        lineStarts = IntArray(count) { i -> layout.getLineStart(i) },
+                        lineEnds = IntArray(count) { i -> layout.getLineEnd(i, visibleEnd = true) }
+                    )
+                }
+
+                BookPaginator.paginateBookMeasured(
+                    chapters = chapters,
+                    pageHeightPx = bodyHeightPx,
+                    paragraphSpacingPx = paragraphSpacingPx,
+                    headerExtraPx = headerExtraPx,
+                    measurer = composeMeasurer
                 )
-                val avgCharWidthPx = (measured.size.width.toFloat() / sample.length).coerceAtLeast(8f)
-                val availWidthPx = with(density) {
-                    (maxWidth - (settings.horizontalMarginDp * 2).dp).toPx().coerceAtLeast(120f)
-                }
-                val availHeightPx = with(density) {
-                    // Reserve safe space for status bar, top breathing room, and bottom page footer
-                    (maxHeight - 132.dp).toPx().coerceAtLeast(180f)
-                }
-                val lineHeightPx = with(density) {
-                    (settings.fontSizeSp * settings.lineHeightMultiplier).sp.toPx().coerceAtLeast(16f)
-                }
-                val maxCharsPerLine = ((availWidthPx / avgCharWidthPx) * 0.90f).toInt().coerceAtLeast(18)
-                val maxLinesPerPage = ((availHeightPx / lineHeightPx) * 0.86f).toInt().coerceAtLeast(6)
-                BookPaginator.paginateBook(chapters, maxCharsPerLine, maxLinesPerPage)
             }
         }
 
@@ -590,14 +630,14 @@ private fun PagedBookCanvas(
                 }
             }
             .padding(horizontal = horizontalMarginDp.dp)
-            .padding(top = 24.dp, bottom = 12.dp)
+            .padding(top = 14.dp, bottom = 10.dp)
     ) {
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (page.showChapterHeader) {
                 Text(
@@ -608,7 +648,10 @@ private fun PagedBookCanvas(
                     fontWeight = FontWeight.Bold,
                     color = textColor
                 )
-                HorizontalDivider(color = secondaryColor.copy(alpha = 0.25f))
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = secondaryColor.copy(alpha = 0.25f)
+                )
             }
 
             for (paragraph in page.paragraphs) {
@@ -624,10 +667,12 @@ private fun PagedBookCanvas(
             }
         }
 
-        // Subtle e-reader footer (visible even when HUD is hidden)
-        Spacer(modifier = Modifier.height(8.dp))
+        // Subtle e-reader footer (exact 26dp total height matching pagination budget)
+        Spacer(modifier = Modifier.height(6.dp))
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(20.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {

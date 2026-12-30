@@ -11,113 +11,150 @@ data class BookPage(
     val paragraphs: List<String>
 )
 
+data class MeasuredLineBlock(
+    val lineCount: Int,
+    val totalHeightPx: Float,
+    val lineBottomsPx: FloatArray,
+    val lineStarts: IntArray,
+    val lineEnds: IntArray
+)
+
+fun interface TextBlockMeasurer {
+    fun measure(text: String, isQuote: Boolean, isHeader: Boolean): MeasuredLineBlock
+}
+
 object BookPaginator {
 
     /**
-     * Splits all [chapters] into screen-sized [BookPage] items so horizontal swipe
-     * turns pages both within long chapters and seamlessly across chapter boundaries.
+     * Paginates all [chapters] using exact measured line pixel metrics so every page
+     * fills cleanly down to the bottom margin without awkward gaps or vertical clipping.
      */
-    fun paginateBook(
+    fun paginateBookMeasured(
         chapters: List<BookChapter>,
-        maxCharsPerLine: Int,
-        maxLinesPerPage: Int
+        pageHeightPx: Float,
+        paragraphSpacingPx: Float,
+        headerExtraPx: Float,
+        measurer: TextBlockMeasurer
     ): List<BookPage> {
         if (chapters.isEmpty()) return emptyList()
-
-        val safeCharsPerLine = maxCharsPerLine.coerceAtLeast(16)
-        val safeLinesPerPage = maxLinesPerPage.coerceAtLeast(6)
+        val safePageHeight = pageHeightPx.coerceAtLeast(64f)
         val pages = mutableListOf<BookPage>()
 
         for (chapter in chapters) {
-            val chapterPages = paginateChapter(
+            val chapterPages = paginateChapterMeasured(
                 chapter = chapter,
-                maxCharsPerLine = safeCharsPerLine,
-                maxLinesPerPage = safeLinesPerPage,
+                pageHeightPx = safePageHeight,
+                paragraphSpacingPx = paragraphSpacingPx,
+                headerExtraPx = headerExtraPx,
+                measurer = measurer,
                 startPageIndex = pages.size
             )
             pages.addAll(chapterPages)
         }
-
         return pages
     }
 
-    private fun paginateChapter(
+    private fun paginateChapterMeasured(
         chapter: BookChapter,
-        maxCharsPerLine: Int,
-        maxLinesPerPage: Int,
+        pageHeightPx: Float,
+        paragraphSpacingPx: Float,
+        headerExtraPx: Float,
+        measurer: TextBlockMeasurer,
         startPageIndex: Int
     ): List<BookPage> {
         val result = mutableListOf<BookPage>()
         var currentParagraphs = mutableListOf<String>()
-        var isFirstPageOfChapter = true
+        var showHeaderOnPage = true
 
-        // Reserve lines for the chapter heading + divider on the first page of each chapter
-        val headerLines = (estimateWrappedLines(chapter.title, (maxCharsPerLine * 0.78f).toInt().coerceAtLeast(12)) + 2)
-            .coerceAtMost((maxLinesPerPage / 2).coerceAtLeast(3))
-        var usedLines = headerLines
+        val headerBlock = measurer.measure(chapter.title, isQuote = false, isHeader = true)
+        var usedHeightPx = (headerBlock.totalHeightPx + headerExtraPx)
+            .coerceAtMost(pageHeightPx * 0.45f)
 
         fun flushPage() {
-            if (currentParagraphs.isEmpty() && !isFirstPageOfChapter) return
+            if (currentParagraphs.isEmpty() && !showHeaderOnPage) return
             result.add(
                 BookPage(
                     pageIndex = startPageIndex + result.size,
                     chapterIndex = chapter.index,
                     pageInChapter = result.size,
                     chapterTitle = chapter.title,
-                    showChapterHeader = isFirstPageOfChapter,
+                    showChapterHeader = showHeaderOnPage,
                     paragraphs = currentParagraphs.toList()
                 )
             )
             currentParagraphs = mutableListOf()
-            isFirstPageOfChapter = false
-            usedLines = 0
+            showHeaderOnPage = false
+            usedHeightPx = 0f
         }
 
-        val paragraphQueue = ArrayDeque<String>()
-        chapter.paragraphs.filter { it.isNotBlank() }.forEach { paragraphQueue.addLast(it) }
+        val queue = ArrayDeque<String>()
+        chapter.paragraphs.filter { it.isNotBlank() }.forEach { queue.addLast(it) }
 
-        if (paragraphQueue.isEmpty()) {
+        if (queue.isEmpty()) {
             flushPage()
             return result
         }
 
-        while (paragraphQueue.isNotEmpty()) {
-            val paragraph = paragraphQueue.removeFirst()
-            val spacingLines = if (currentParagraphs.isEmpty()) 0 else 1
-            val neededLines = estimateWrappedLines(paragraph, maxCharsPerLine)
-            val remainingLines = maxLinesPerPage - usedLines - spacingLines
+        while (queue.isNotEmpty()) {
+            val paragraph = queue.removeFirst()
+            val isQuote = paragraph.startsWith("“") && paragraph.endsWith("”")
+            val measured = measurer.measure(paragraph, isQuote = isQuote, isHeader = false)
+
+            val spacingBefore = if (currentParagraphs.isEmpty() && !showHeaderOnPage) 0f else paragraphSpacingPx
+            val remainingPx = pageHeightPx - usedHeightPx - spacingBefore
+
+            if (measured.totalHeightPx <= remainingPx) {
+                currentParagraphs.add(paragraph)
+                usedHeightPx += spacingBefore + measured.totalHeightPx
+                continue
+            }
+
+            // Find the last wrapped line that fits cleanly in the remaining vertical space
+            var lastFittingLine = -1
+            for (lineIdx in 0 until measured.lineCount) {
+                if (measured.lineBottomsPx[lineIdx] <= remainingPx) {
+                    lastFittingLine = lineIdx
+                } else {
+                    break
+                }
+            }
 
             when {
-                neededLines <= remainingLines -> {
-                    currentParagraphs.add(paragraph)
-                    usedLines += spacingLines + neededLines
-                }
+                // At least 1 line fits right down to the bottom of the current page:
+                // split cleanly at the exact wrapped line break so zero vertical space is wasted!
+                lastFittingLine >= 0 && lastFittingLine + 1 < measured.lineCount -> {
+                    val headEnd = measured.lineEnds[lastFittingLine].coerceIn(0, paragraph.length)
+                    val tailStart = measured.lineStarts[lastFittingLine + 1].coerceIn(headEnd, paragraph.length)
+                    val head = paragraph.substring(0, headEnd).trimEnd()
+                    val tail = paragraph.substring(tailStart).trimStart()
 
-                // Doesn't fit on current page, and current page already has content:
-                // if the paragraph fits cleanly on a fresh page, move it to the next page.
-                currentParagraphs.isNotEmpty() && neededLines <= maxLinesPerPage -> {
-                    flushPage()
-                    paragraphQueue.addFirst(paragraph)
-                }
-
-                // Very long paragraph: split cleanly at word boundaries across pages.
-                else -> {
-                    val budgetLines = if (remainingLines >= 3) {
-                        remainingLines
-                    } else {
-                        if (currentParagraphs.isNotEmpty() || isFirstPageOfChapter) {
-                            flushPage()
-                        }
-                        maxLinesPerPage
-                    }
-
-                    val (head, tail) = splitParagraphToFitLines(paragraph, maxCharsPerLine, budgetLines)
                     if (head.isNotBlank()) {
                         currentParagraphs.add(head)
                     }
                     flushPage()
                     if (tail.isNotBlank()) {
-                        paragraphQueue.addFirst(tail)
+                        queue.addFirst(tail)
+                    }
+                }
+
+                // Nothing fits on the remaining sliver of the current page -> move to a fresh page
+                currentParagraphs.isNotEmpty() || showHeaderOnPage -> {
+                    flushPage()
+                    queue.addFirst(paragraph)
+                }
+
+                // Edge case: even 1 line exceeds a very small viewport on an empty page -> force progress
+                else -> {
+                    if (measured.lineCount > 1) {
+                        val headEnd = measured.lineEnds[0].coerceIn(1, paragraph.length)
+                        val tailStart = measured.lineStarts[1].coerceIn(headEnd, paragraph.length)
+                        currentParagraphs.add(paragraph.substring(0, headEnd).trimEnd())
+                        flushPage()
+                        val tail = paragraph.substring(tailStart).trimStart()
+                        if (tail.isNotBlank()) queue.addFirst(tail)
+                    } else {
+                        currentParagraphs.add(paragraph)
+                        flushPage()
                     }
                 }
             }
@@ -130,79 +167,81 @@ object BookPaginator {
         return result
     }
 
-    fun estimateWrappedLines(text: String, maxCharsPerLine: Int): Int {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return 0
-        val width = maxCharsPerLine.coerceAtLeast(1)
-        val words = trimmed.split(Regex("\\s+"))
-        var lines = 1
-        var currentLineLen = 0
-
-        for (word in words) {
-            if (currentLineLen == 0) {
-                if (word.length <= width) {
-                    currentLineLen = word.length
-                } else {
-                    lines += (word.length - 1) / width
-                    currentLineLen = word.length % width
-                    if (currentLineLen == 0) currentLineLen = width
-                }
-            } else if (currentLineLen + 1 + word.length <= width) {
-                currentLineLen += 1 + word.length
-            } else {
-                lines++
-                if (word.length <= width) {
-                    currentLineLen = word.length
-                } else {
-                    lines += (word.length - 1) / width
-                    currentLineLen = word.length % width
-                    if (currentLineLen == 0) currentLineLen = width
-                }
-            }
-        }
-        return lines
+    /**
+     * Pure-Kotlin line-count paginator (used as a deterministic fallback and in JVM unit tests).
+     */
+    fun paginateBook(
+        chapters: List<BookChapter>,
+        maxCharsPerLine: Int,
+        maxLinesPerPage: Int
+    ): List<BookPage> {
+        val safeChars = maxCharsPerLine.coerceAtLeast(16)
+        val safeLines = maxLinesPerPage.coerceAtLeast(6)
+        val lineHeightPx = 10f
+        val measurer = EstimatedBlockMeasurer(
+            maxCharsPerLine = safeChars,
+            lineHeightPx = lineHeightPx
+        )
+        return paginateBookMeasured(
+            chapters = chapters,
+            pageHeightPx = safeLines * lineHeightPx,
+            paragraphSpacingPx = lineHeightPx * 0.6f,
+            headerExtraPx = lineHeightPx * 1.2f,
+            measurer = measurer
+        )
     }
 
-    private fun splitParagraphToFitLines(
-        text: String,
-        maxCharsPerLine: Int,
-        maxLines: Int
-    ): Pair<String, String> {
-        val words = text.trim().split(Regex("\\s+"))
-        if (words.size <= 1) {
-            val maxChars = (maxCharsPerLine * maxLines).coerceAtLeast(24)
-            return if (text.length <= maxChars) {
-                text to ""
-            } else {
-                text.substring(0, maxChars) to text.substring(maxChars)
+    internal class EstimatedBlockMeasurer(
+        private val maxCharsPerLine: Int,
+        private val lineHeightPx: Float
+    ) : TextBlockMeasurer {
+        override fun measure(text: String, isQuote: Boolean, isHeader: Boolean): MeasuredLineBlock {
+            val width = when {
+                isHeader -> (maxCharsPerLine * 0.78f).toInt().coerceAtLeast(12)
+                isQuote -> (maxCharsPerLine * 0.92f).toInt().coerceAtLeast(12)
+                else -> maxCharsPerLine
             }
-        }
+            val effectiveLineHeight = if (isHeader) lineHeightPx * 1.25f else lineHeightPx
 
-        val width = maxCharsPerLine.coerceAtLeast(1)
-        val allowedLines = maxLines.coerceAtLeast(1)
-        var linesUsed = 1
-        var currentLineLen = 0
-        var splitIndex = 0
+            val starts = mutableListOf<Int>()
+            val ends = mutableListOf<Int>()
 
-        for (i in words.indices) {
-            val word = words[i]
-            val nextLen = if (currentLineLen == 0) word.length else currentLineLen + 1 + word.length
-            if (nextLen <= width) {
-                currentLineLen = nextLen
-                splitIndex = i + 1
-            } else {
-                if (linesUsed >= allowedLines) {
-                    break
+            var idx = 0
+            val len = text.length
+            while (idx < len) {
+                while (idx < len && text[idx].isWhitespace()) idx++
+                if (idx >= len) break
+                val lineStart = idx
+                var lineEnd = (idx + width).coerceAtMost(len)
+                if (lineEnd < len && !text[lineEnd].isWhitespace()) {
+                    val lastSpace = text.lastIndexOf(' ', lineEnd)
+                    if (lastSpace > lineStart) {
+                        lineEnd = lastSpace
+                    }
                 }
-                linesUsed++
-                currentLineLen = word.length.coerceAtMost(width)
-                splitIndex = i + 1
+                starts.add(lineStart)
+                ends.add(lineEnd)
+                idx = lineEnd
             }
-        }
 
-        if (splitIndex == 0) splitIndex = 1
-        val head = words.subList(0, splitIndex).joinToString(" ")
-        val tail = if (splitIndex < words.size) words.subList(splitIndex, words.size).joinToString(" ") else ""
-        return head to tail
+            if (starts.isEmpty()) {
+                return MeasuredLineBlock(
+                    lineCount = 1,
+                    totalHeightPx = effectiveLineHeight,
+                    lineBottomsPx = floatArrayOf(effectiveLineHeight),
+                    lineStarts = intArrayOf(0),
+                    lineEnds = intArrayOf(text.length)
+                )
+            }
+
+            val bottoms = FloatArray(starts.size) { i -> (i + 1) * effectiveLineHeight }
+            return MeasuredLineBlock(
+                lineCount = starts.size,
+                totalHeightPx = starts.size * effectiveLineHeight,
+                lineBottomsPx = bottoms,
+                lineStarts = starts.toIntArray(),
+                lineEnds = ends.toIntArray()
+            )
+        }
     }
 }

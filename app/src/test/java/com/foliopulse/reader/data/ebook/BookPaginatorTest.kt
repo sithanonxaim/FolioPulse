@@ -61,4 +61,50 @@ class BookPaginatorTest {
         val reconstructed = pages.flatMap { it.paragraphs }.joinToString(" ")
         assertEquals(longParagraph, reconstructed)
     }
+
+    @Test
+    fun fillsEveryNonFinalPageDownToBottomMarginWithoutLargeGaps() {
+        // Construct a chapter of medium 6-line paragraphs on a 10-line page:
+        // Without line-level splitting, each page would only hold 1 paragraph (60% full, 40% gap).
+        // With line-level splitting, page 0+ must fill ~90-100% of pageHeightPx!
+        val mediumPara = (1..36).joinToString(" ") { "token$it" }
+        val chapters = listOf(BookChapter(0, "Dense Chapter", List(6) { mediumPara }))
+
+        val lineHeightPx = 20f
+        val pageHeightPx = 220f // 11 lines
+        val spacingPx = 12f
+        val headerExtraPx = 13f
+        val measurer = BookPaginator.EstimatedBlockMeasurer(maxCharsPerLine = 36, lineHeightPx = lineHeightPx)
+
+        val pages = BookPaginator.paginateBookMeasured(
+            chapters = chapters,
+            pageHeightPx = pageHeightPx,
+            paragraphSpacingPx = spacingPx,
+            headerExtraPx = headerExtraPx,
+            measurer = measurer
+        )
+
+        assertTrue("Should produce multiple pages", pages.size >= 3)
+
+        // Every page except the last page of the chapter must fill at least 85% of the viewport height
+        for (page in pages.dropLast(1)) {
+            var height = 0f
+            if (page.showChapterHeader) {
+                height += measurer.measure(page.chapterTitle, isQuote = false, isHeader = true).totalHeightPx + headerExtraPx
+            }
+            page.paragraphs.forEachIndexed { idx, p ->
+                if (idx > 0 || page.showChapterHeader) height += spacingPx
+                height += measurer.measure(p, isQuote = false, isHeader = false).totalHeightPx
+            }
+            assertTrue(
+                "Page ${page.pageIndex} filled ${height}px / ${pageHeightPx}px (expected >= 85% and <= 100%)",
+                height >= pageHeightPx * 0.85f && height <= pageHeightPx + 0.1f
+            )
+        }
+
+        // And zero words lost across all splits
+        val expectedWords = chapters.flatMap { it.paragraphs }.joinToString(" ").split(Regex("\\s+"))
+        val actualWords = pages.flatMap { it.paragraphs }.joinToString(" ").split(Regex("\\s+"))
+        assertEquals(expectedWords, actualWords)
+    }
 }
